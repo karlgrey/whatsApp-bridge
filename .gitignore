@@ -2,3 +2,4 @@ data/
 node_modules/
 .env
 config/chats.json
+config/app-inbox.json

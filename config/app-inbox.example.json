@@ -1,0 +1,4 @@
+{
+  "appInboxDir": "/opt/beispiel-app/data/wa-outbox",
+  "appInboxAllowedJids": ["491701234567@s.whatsapp.net"]
+}

@@ -1,6 +1,8 @@
-import { describe, it, expect } from 'vitest';
-import { loadWhitelist, loadSendConfig } from './config.js';
-import { writeFileSync, rmSync } from 'node:fs';
+import { describe, it, expect, vi } from 'vitest';
+import { loadWhitelist, loadSendConfig, loadAppInboxConfig } from './config.js';
+import { writeFileSync, rmSync, mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 
 describe('loadWhitelist', () => {
   it('liefert leere Map wenn Datei fehlt', () => {
@@ -38,5 +40,43 @@ describe('loadSendConfig', () => {
     writeFileSync('/tmp/wab-send-on.json', JSON.stringify({ enabled: true }));
     expect(loadSendConfig('/tmp/wab-send-on.json')).toEqual({ enabled: true });
     rmSync('/tmp/wab-send-on.json');
+  });
+});
+
+describe('loadAppInboxConfig (#1714)', () => {
+  const load = (content: unknown, dataDir = '/srv/bridge/data') => {
+    const file = path.join(mkdtempSync(path.join(tmpdir(), 'wab-appcfg-')), 'app-inbox.json');
+    writeFileSync(file, typeof content === 'string' ? content : JSON.stringify(content));
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      return { config: loadAppInboxConfig(file, dataDir), warned: warn.mock.calls.length > 0 };
+    } finally {
+      warn.mockRestore();
+    }
+  };
+  const jids = ['4917xxx@s.whatsapp.net'];
+
+  it('ohne Datei: App-Eingang aus', () => {
+    expect(loadAppInboxConfig('/tmp/wab-app-inbox-nope.json')).toBeNull();
+  });
+
+  it('lädt Ordner und erlaubte Empfänger', () => {
+    expect(load({ appInboxDir: '/opt/app/data/wa-outbox/', appInboxAllowedJids: jids }).config).toEqual({
+      appInboxDir: '/opt/app/data/wa-outbox',
+      appInboxAllowedJids: new Set(jids),
+    });
+  });
+
+  it.each([
+    ['kaputtes JSON', '{ nicht: json'],
+    ['null', 'null'],
+    ['Ordner fehlt', { appInboxAllowedJids: jids }],
+    ['relativer Ordner', { appInboxDir: 'data/x', appInboxAllowedJids: jids }],
+    ['Empfängerliste fehlt', { appInboxDir: '/opt/x' }],
+    ['Empfänger kein String', { appInboxDir: '/opt/x', appInboxAllowedJids: [1] }],
+    ['Ordner im Datenverzeichnis', { appInboxDir: '/srv/bridge/data/outbox', appInboxAllowedJids: jids }],
+    ['Ordner über dem Datenverzeichnis', { appInboxDir: '/srv/bridge', appInboxAllowedJids: jids }],
+  ])('ungültig (%s): Warnung, App-Eingang aus', (_name, content) => {
+    expect(load(content)).toEqual({ config: null, warned: true });
   });
 });

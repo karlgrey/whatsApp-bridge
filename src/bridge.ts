@@ -13,6 +13,11 @@
  * zweiter Prozess, kein zusätzliches Session-Risiko. Details:
  * docs/superpowers/specs/2026-07-30-outbox-send-channel-design.md.
  *
+ * App-Eingang (#1714, seit 25.12.2026): Aufträge von Apps kommen aus einem
+ * zweiten Ordner (config/app-inbox.json) mit eigener, enger Empfängerliste —
+ * nur lesen und löschen, nie verschieben. `data/outbox` selbst muss ein echter
+ * Ordner sein, sonst startet die Bridge nicht. Details: src/app-inbox.ts.
+ *
  * WA-Web-Version (#326, seit 07.08.2026): wird beim Prozessstart einmalig
  * dynamisch über `resolveWaVersion()` aufgelöst (Fallback-Kette wa-web →
  * Baileys-Repo → Paket-Default) statt fest im installierten Baileys-Paket
@@ -44,13 +49,14 @@ import makeWASocket, {
 import qrcode from 'qrcode-terminal';
 import path from 'node:path';
 import { mkdirSync, writeFileSync } from 'node:fs';
-import { DATA_DIR, loadWhitelist } from './config.js';
+import { DATA_DIR, loadWhitelist, loadAppInboxConfig } from './config.js';
 import { openDb, insertMessage, setMediaPath, type StoredMessage } from './storage.js';
 import { mapMessage, learnLidMappingFromMessage, type BaileysLikeMessage } from './pipeline.js';
 import { planMediaFile } from './media.js';
 import { writeStatus, readStatus } from './status.js';
 import { detectGap, appendGap, type ConnectionGap } from './gap-detector.js';
-import { startOutboxWatcher, type OutboxWatcherHandle } from './outbox-watcher.js';
+import { startOutboxWatcher, assertOutboxIsRealDir, type OutboxWatcherHandle, type SendFn } from './outbox-watcher.js';
+import { processAppInboxOnce, createAppInboxState } from './app-inbox.js';
 import { resolveWaVersion } from './wa-version.js';
 import { loadLidMap, saveLidMap, upsertLidMapping, type LidMap } from './lid-map.js';
 import { sendToPn, resolveWhitelistLids } from './jid-resolver.js';
@@ -80,6 +86,15 @@ const mediaLogger = {
 
 const whitelist = loadWhitelist();
 log(`Whitelist: ${whitelist.size} Chat(s) — außerhalb davon wird nichts gespeichert.`);
+
+// App-Eingang (#1714): einmal beim Start geladen; ohne gültige Konfiguration aus.
+const appInbox = loadAppInboxConfig();
+const appInboxState = createAppInboxState();
+log(
+  appInbox
+    ? `App-Eingang: ${appInbox.appInboxDir}, ${appInbox.appInboxAllowedJids.size} erlaubte(r) Empfänger.`
+    : 'App-Eingang: aus (keine gültige config/app-inbox.json).',
+);
 
 const db = openDb();
 let backoffMs = BACKOFF_START_MS;
@@ -161,24 +176,28 @@ async function start(): Promise<void> {
       // Outbox-Watcher erst starten, wenn eine gültige Session steht — er
       // nutzt sock.sendMessage direkt, das darf nie eine tote Session treffen.
       outboxWatcher?.stop();
+      // PN↔LID-Auflösung (#532): erst frisch per onWhatsApp versuchen (wie
+      // bisher); schlägt das fehl, aber eine LID ist bekannt, wird an die
+      // LID gesendet; ist gar keine Zustellung möglich, wirft sendToPn —
+      // der Watcher markiert die Datei dann "failed" statt "sent" (siehe
+      // outbox-watcher.ts, unverändert).
+      const sendFn: SendFn = async (chatJid, text) => {
+        await sendToPn(chatJid, text, {
+          onWhatsApp: (jid) => sock.onWhatsApp(jid),
+          sendMessage: async (jid, t) => {
+            await sock.sendMessage(jid, { text: t });
+          },
+          knownLid: lidMap[chatJid],
+          onLearnedLid: (lid) => learnLid(chatJid, lid),
+          log,
+        });
+      };
       outboxWatcher = startOutboxWatcher({
-        // PN↔LID-Auflösung (#532): erst frisch per onWhatsApp versuchen (wie
-        // bisher); schlägt das fehl, aber eine LID ist bekannt, wird an die
-        // LID gesendet; ist gar keine Zustellung möglich, wirft sendToPn —
-        // der Watcher markiert die Datei dann "failed" statt "sent" (siehe
-        // outbox-watcher.ts, unverändert).
-        sendFn: async (chatJid, text) => {
-          await sendToPn(chatJid, text, {
-            onWhatsApp: (jid) => sock.onWhatsApp(jid),
-            sendMessage: async (jid, t) => {
-              await sock.sendMessage(jid, { text: t });
-            },
-            knownLid: lidMap[chatJid],
-            onLearnedLid: (lid) => learnLid(chatJid, lid),
-            log,
-          });
-        },
+        sendFn,
         log,
+        afterOutbox: appInbox
+          ? () => processAppInboxOnce({ ...appInbox, sendFn, log, state: appInboxState })
+          : undefined,
       });
 
       // Whitelist-weite LID-Auflösung (#532): einmal pro Prozess (nicht bei
@@ -306,6 +325,16 @@ async function start(): Promise<void> {
     setMediaPath(db, stored.id, plan.relPath);
     log(`Medium gespeichert: ${plan.relPath} (${buffer.length} Bytes)`);
   }
+}
+
+// Startprüfung (#1714): nie mit einem Symlink als eigenem Briefkasten laufen.
+try {
+  assertOutboxIsRealDir();
+} catch (err) {
+  const detail = `Start abgebrochen: ${(err as Error).message}`;
+  log(detail);
+  writeBridgeStatus({ connected: false, detail });
+  process.exit(1);
 }
 
 writeBridgeStatus({ connected: false, detail: 'startet' });
