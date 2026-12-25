@@ -13,6 +13,7 @@ import {
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { APP_INBOX_MAX_BYTES, APP_INBOX_MAX_PER_TICK, createAppInboxState, processAppInboxOnce } from './app-inbox.js';
+import { recoverOrphans } from './outbox-watcher.js';
 
 const WANJA = '4917xxx@s.whatsapp.net';
 const MICHA = '4916xxx@s.whatsapp.net';
@@ -177,6 +178,26 @@ describe('processAppInboxOnce (#1714)', () => {
     await processAppInboxOnce(t.opts);
     expect(t.sendFn).toHaveBeenCalledTimes(1);
     expect(t.results(t.opts.failedDir)).toMatchObject([{ ergebnis: 'failed', grund: 'Error: Timeout' }]);
+  });
+
+  it('Absturz während des Versands: Crash-Rest landet in failed/, sent.log-Zeile trägt „app:", kein zweiter Versand', async () => {
+    // Versand hängt für immer: Zustand wie nach einem Absturz zwischen unlink und Ergebnis.
+    const t = setup(vi.fn(() => new Promise<void>(() => {})));
+    t.put('a.json', { chatJid: WANJA, text: 'Hallo' });
+    void processAppInboxOnce(t.opts);
+    expect(t.sendFn).toHaveBeenCalledTimes(1);
+    expect(t.list(t.inbox)).toEqual([]);
+    expect(t.list(t.opts.processingDir)).toHaveLength(1);
+
+    recoverOrphans(t.opts); // Neustart des Watchers
+    await processAppInboxOnce({ ...t.opts, state: createAppInboxState() });
+
+    expect(t.sendFn).toHaveBeenCalledTimes(1);
+    expect(t.list(t.opts.processingDir)).toEqual([]);
+    expect(t.results(t.opts.failedDir)).toMatchObject([{ quelle: 'app-inbox', chatJid: WANJA, text: 'Hallo' }]);
+    const log = readFileSync(t.opts.sentLogFile, 'utf8');
+    expect(log).toMatch(/\| app:4917xxx@s\.whatsapp\.net \| rejected \| unklarer Zustand/);
+    expect(log).not.toContain(`| ${WANJA} |`);
   });
 
   it('Dry-Run bei ausgeschaltetem Feature-Flag', async () => {

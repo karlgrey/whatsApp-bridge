@@ -226,9 +226,12 @@ export function recoverOrphans(opts: OutboxDirs & { log?: (msg: string) => void 
     const claimedPath = path.join(dirs.processingDir, fileName);
     let entry: OutboxLogEntry = { chatJid: 'unbekannt', text: '' };
     try {
-      const raw = JSON.parse(readFileSync(claimedPath, 'utf8')) as Partial<OutboxLogEntry>;
+      const raw = JSON.parse(readFileSync(claimedPath, 'utf8')) as Partial<OutboxLogEntry> & { quelle?: unknown };
+      const chatJid = typeof raw.chatJid === 'string' ? raw.chatJid : 'unbekannt';
       entry = {
-        chatJid: typeof raw.chatJid === 'string' ? raw.chatJid : 'unbekannt',
+        // Claims aus dem App-Eingang (#1714) auch hier mit „app:" kennzeichnen, wie in
+        // app-inbox.ts: wa-send.sh/push-micha-wa.sh lesen „| <jid> |" als IHR Ergebnis.
+        chatJid: raw.quelle === 'app-inbox' ? `app:${chatJid}` : chatJid,
         text: typeof raw.text === 'string' ? raw.text : '',
       };
     } catch {
