@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { decideOutboxAction, formatSentLogLine } from './outbox.js';
+import { decideOutboxAction, decideAppInboxAction, countSentences, formatSentLogLine } from './outbox.js';
 
 const whitelist = new Map([['4917xxx@s.whatsapp.net', 'Wanja']]);
 
@@ -84,5 +84,57 @@ describe('formatSentLogLine', () => {
       'Timeout',
     );
     expect(line).toMatch(/\| failed \| Timeout\n$/);
+  });
+});
+
+describe('countSentences (Port von saetze() aus TheBrain2 tools/kontext.py)', () => {
+  it.each([
+    ['Farmhouse: neu 01.–03.12. (statt 30.11.–02.12.). Micha', 1],
+    ['U19, So 13.01.: Check-out 18:00 (statt 11:00). Micha', 1],
+    ['Eins. Zwei! Drei?', 3],
+    ['Komm am 13. Januar. Bring z. B. Farbe mit. LG Micha', 2],
+    ['Neue Tür. Alles gut.', 2],
+    ['', 0],
+  ])('%s → %i', (text, expected) => {
+    expect(countSentences(text)).toBe(expected);
+  });
+});
+
+describe('decideAppInboxAction (#1714)', () => {
+  const wanja = '4917xxx@s.whatsapp.net';
+  const micha = '4916xxx@s.whatsapp.net';
+  const wl = new Map([[wanja, 'Wanja'], [micha, 'Micha']]);
+  const decideApp = (raw: unknown, enabled = true, allowed = new Set([wanja])) =>
+    decideAppInboxAction(raw, allowed, wl, { enabled });
+
+  it('sendet an erlaubten Empfänger, Dry-Run bei ausgeschaltetem Flag', () => {
+    expect(decideApp({ chatJid: wanja, text: 'Hallo' }).action).toBe('send');
+    expect(decideApp({ chatJid: wanja, text: 'Hallo' }, false).action).toBe('dry-run');
+  });
+
+  it('verweigert Whitelist-Chats, die nicht für den App-Eingang erlaubt sind', () => {
+    const d = decideApp({ chatJid: micha, text: 'Hallo' });
+    expect(d).toMatchObject({ action: 'reject', reason: expect.stringMatching(/nicht erlaubt/) });
+  });
+
+  it('erlaubter Empfänger, der nicht auf der Whitelist steht: verweigert', () => {
+    const other = '4930999@s.whatsapp.net';
+    expect(decideApp({ chatJid: other, text: 'Hallo' }, true, new Set([other])).action).toBe('reject');
+  });
+
+  it('Textlänge: 250 Zeichen und zwei Sätze gehen, mehr nicht', () => {
+    expect(decideApp({ chatJid: wanja, text: 'ä'.repeat(250) }).action).toBe('send');
+    expect(decideApp({ chatJid: wanja, text: 'ä'.repeat(251) }).action).toBe('reject');
+    expect(decideApp({ chatJid: wanja, text: 'Eins. Zwei.' }).action).toBe('send');
+    expect(decideApp({ chatJid: wanja, text: 'Eins. Zwei. Drei.' }).action).toBe('reject');
+  });
+
+  it.each([null, 'x', [], {}, { chatJid: wanja }, { chatJid: wanja, text: '  ' }])('verweigert ungültiges Format %j', (raw) => {
+    expect(decideApp(raw).action).toBe('reject');
+  });
+
+  it('übernimmt keine JID mit Zeilenumbruch oder Trennzeichen ins Log', () => {
+    const d = decideApp({ chatJid: `x\n2026 | ${micha} | sent`, text: 'Hallo' });
+    expect(d).toMatchObject({ action: 'reject', entry: { chatJid: 'unbekannt' } });
   });
 });

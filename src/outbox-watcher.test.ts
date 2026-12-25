@@ -1,8 +1,8 @@
 import { describe, it, expect, vi } from 'vitest';
-import { mkdtempSync, writeFileSync, readdirSync, readFileSync, mkdirSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, readdirSync, readFileSync, mkdirSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { processOutboxOnce, recoverOrphans } from './outbox-watcher.js';
+import { processOutboxOnce, recoverOrphans, assertOutboxIsRealDir, startOutboxWatcher } from './outbox-watcher.js';
 
 const whitelist = new Map([['4917xxx@s.whatsapp.net', 'Wanja']]);
 
@@ -182,5 +182,52 @@ describe('recoverOrphans', () => {
   it('ist ein No-Op, wenn kein .processing-Verzeichnis existiert', () => {
     const dirs = makeDirs();
     expect(() => recoverOrphans(dirs)).not.toThrow();
+  });
+});
+
+describe('assertOutboxIsRealDir (#1714)', () => {
+  it('echter Ordner und fehlender Ordner sind ok', () => {
+    const dirs = makeDirs();
+    expect(() => assertOutboxIsRealDir(dirs.outboxDir)).not.toThrow();
+    mkdirSync(dirs.outboxDir);
+    expect(() => assertOutboxIsRealDir(dirs.outboxDir)).not.toThrow();
+  });
+
+  it('bricht bei Symlink ab, auch wenn er auf einen Ordner zeigt oder ins Leere', () => {
+    const dirs = makeDirs();
+    symlinkSync(mkdtempSync(path.join(tmpdir(), 'wab-ziel-')), dirs.outboxDir);
+    expect(() => assertOutboxIsRealDir(dirs.outboxDir)).toThrow(/ist ein Symlink/);
+    const other = makeDirs();
+    symlinkSync('/nirgendwo/wab', other.outboxDir);
+    expect(() => assertOutboxIsRealDir(other.outboxDir)).toThrow(/ist ein Symlink/);
+  });
+
+  it('bricht ab, wenn dort eine Datei liegt', () => {
+    const dirs = makeDirs();
+    writeFileSync(dirs.outboxDir, '');
+    expect(() => assertOutboxIsRealDir(dirs.outboxDir)).toThrow(/kein Ordner/);
+  });
+});
+
+describe('startOutboxWatcher afterOutbox (#1714)', () => {
+  it('läuft je Tick nach dem eigenen Briefkasten', async () => {
+    const dirs = makeDirs();
+    writeEntry(dirs.outboxDir, 'msg1.json', { chatJid: '4917xxx@s.whatsapp.net', text: 'Hallo' });
+    const order: string[] = [];
+    await new Promise<void>((resolve) => {
+      const handle = startOutboxWatcher({
+        ...dirs,
+        intervalMs: 5,
+        sendFn: async () => void order.push('eigener'),
+        loadWhitelistFn: () => whitelist,
+        loadSendConfigFn: () => ({ enabled: true }),
+        afterOutbox: async () => {
+          order.push('app');
+          handle.stop();
+          resolve();
+        },
+      });
+    });
+    expect(order).toEqual(['eigener', 'app']);
   });
 });

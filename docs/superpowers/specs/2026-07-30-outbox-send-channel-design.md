@@ -2,6 +2,8 @@
 
 **Datum:** 2026-07-30 · **Status:** implementiert (Branch `feature/send-outbox-watcher`),
 Aktivierung steht aus (Feature-Flag Default AUS)
+**Nachtrag 25.12.2026 (#1714):** `data/outbox` muss ein echter Ordner sein; Aufträge
+von Apps laufen über einen getrennten App-Eingang (README, `src/app-inbox.ts`).
 **Kontext:** Die Bridge war v1 bewusst read-only (siehe
 `2026-07-08-whatsapp-bridge-design.md`). Jetzt kommt ein Sende-Kanal dazu —
 aber ausdrücklich **kein autonomes Senden**: ein reiner Ausführungskanal für

@@ -14,14 +14,16 @@ Spec Send-Kanal: `docs/superpowers/specs/2026-07-30-outbox-send-channel-design.m
 - **Senden nur explizit freigegeben:** Der Empfangsteil ist read-only. Der
   Outbox-Send-Kanal (#312) sendet NIE autonom — nur manuell abgelegte,
   einzeln freigegebene Nachrichten, doppelt abgesichert (Whitelist +
-  Feature-Flag, Default AUS/Dry-Run). Details unten.
+  Feature-Flag, Default AUS/Dry-Run). Details unten. Einzige Ausnahme ist der
+  App-Eingang (#1714, Default AUS): Apps dürfen dort Aufträge ablegen, aber
+  nur an die Empfänger aus `appInboxAllowedJids`.
 - **Whitelist-Default leer:** Ohne Eintrag in `config/chats.json` wird NICHTS
   gespeichert (Empfang) bzw. gesendet (Outbox). Nachrichten/Ziele außerhalb
   der Whitelist werden verworfen, nie persistiert/gesendet.
 - **Keine Medien-Downloads:** nur der Typ (`image`/`video`/`audio`/`document`)
   wird vermerkt.
 - **Daten bleiben lokal:** `data/` (Auth-State, DB, Logs, Status, Outbox) und
-  die echte `config/chats.json` sind gitignored. Chat-Rohinhalte gehen nie
+  die echten `config/chats.json` und `config/app-inbox.json` sind gitignored. Chat-Rohinhalte gehen nie
   ins Wiki, nie in Deploy-Repos, nie auf einen Server mit Angriffsfläche nach
   außen (App-Server, pm2, `/opt`). **Präzisierung (seit #674, 18.09.2026):**
   erlaubte Ausnahme ist ausschließlich der **Claude-Arbeitsplatz auf labs**
@@ -87,6 +89,29 @@ Kurzfassung:
 4. Ergebnis je Datei: eine Zeile in `data/sent.log`
    (`<Timestamp> | <chatJid> | sent|dry-run|failed|rejected`).
 
+`data/outbox` muss ein **echter Ordner** sein. Ist es ein Symlink, bricht die
+Bridge beim Start mit klarer Meldung ab (`data/bridge.log`, `npm run status`).
+
+## App-Eingang (#1714, Default AUS)
+
+Zweiter, getrennter Ordner für Aufträge von Apps. Er gehört einem fremden User
+und gilt deshalb als nicht vertrauenswürdig. Einschalten: `config/app-inbox.json`
+anlegen (gitignored, Vorlage `config/app-inbox.example.json`), Bridge neu starten.
+
+- `appInboxDir`: absoluter Pfad, außerhalb von `data/`. Die App legt dort
+  `{ "chatJid": "…", "text": "…" }` als `*.json` ab (erst `.tmp`, dann rename).
+  Die Bridge braucht Leserecht auf die Dateien und Schreibrecht auf den Ordner.
+- `appInboxAllowedJids`: erlaubte Empfänger. Zusätzlich gelten Whitelist und
+  Feature-Flag wie im eigenen Briefkasten.
+- Fehlt die Datei oder ist sie ungültig, bleibt der App-Eingang aus (Logzeile
+  beim Start), der eigene Briefkasten läuft weiter.
+- Gelesen werden nur reguläre `*.json`-Dateien bis 16 KB, höchstens fünf je
+  Durchlauf. Symlinks und Unterordner werden übersprungen und protokolliert.
+- Text höchstens zwei Sätze und 250 Zeichen, wie bei `tools/wa-send.sh`.
+- Im App-Ordner wird nur gelesen und gelöscht. Das Ergebnis steht als neue Datei
+  `app-<Zeit>-<Zufall>-<Name>.json` mit `ergebnis` und `grund` in
+  `data/outbox/done/` bzw. `failed/`, in `data/sent.log` als `app:<chatJid>`.
+
 ## Re-Pairing (nach loggedOut)
 
 Meldet `npm run status` „loggedOut — bitte neu pairen“:
@@ -101,5 +126,6 @@ Meldet `npm run status` „loggedOut — bitte neu pairen“:
 - Typecheck: `npm run build` (tsc --noEmit)
 - Architektur: `src/pipeline.ts` (purer Filter/Mapper, Empfang) · `src/outbox.ts`
   (purer Entscheidungs-Layer, Versand) · `src/storage.ts` (SQLite) ·
-  `src/outbox-watcher.ts` (Outbox-Polling, Laufzeit) · `src/bridge.ts`
+  `src/outbox-watcher.ts` (Outbox-Polling, Laufzeit) · `src/app-inbox.ts`
+  (App-Eingang, fremd beschreibbarer Ordner) · `src/bridge.ts`
   (Baileys-Runtime, verdrahtet beides) · `src/cli-*.ts` (CLIs)

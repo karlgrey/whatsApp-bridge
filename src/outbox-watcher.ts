@@ -9,8 +9,11 @@
  * direkt in data/outbox/. Verarbeitete Dateien werden atomar (rename, selbes
  * Filesystem) wegverschoben — erst in .processing/ (Claim), dann je nach
  * Ergebnis nach done/ oder failed/ — damit nichts doppelt gesendet wird.
+ *
+ * Diese Abläufe gelten nur für den EIGENEN Briefkasten. Aufträge von Apps
+ * kommen über den getrennten App-Eingang (#1714, src/app-inbox.ts).
  */
-import { readdirSync, readFileSync, renameSync, mkdirSync, appendFileSync } from 'node:fs';
+import { readdirSync, readFileSync, renameSync, mkdirSync, appendFileSync, lstatSync } from 'node:fs';
 import path from 'node:path';
 import { DATA_DIR, loadWhitelist, loadSendConfig, type SendConfig } from './config.js';
 import { decideOutboxAction, formatSentLogLine, type OutboxLogEntry, type SentLogResult } from './outbox.js';
@@ -39,7 +42,7 @@ export interface OutboxWatcherOptions extends OutboxDirs {
   log?: (msg: string) => void;
 }
 
-interface ResolvedDirs {
+export interface ResolvedDirs {
   outboxDir: string;
   doneDir: string;
   failedDir: string;
@@ -47,7 +50,7 @@ interface ResolvedDirs {
   sentLogFile: string;
 }
 
-function resolveDirs(opts: OutboxDirs): ResolvedDirs {
+export function resolveDirs(opts: OutboxDirs): ResolvedDirs {
   return {
     outboxDir: opts.outboxDir ?? OUTBOX_DIR,
     doneDir: opts.doneDir ?? OUTBOX_DONE_DIR,
@@ -57,14 +60,14 @@ function resolveDirs(opts: OutboxDirs): ResolvedDirs {
   };
 }
 
-function ensureDirs(dirs: ResolvedDirs): void {
+export function ensureDirs(dirs: ResolvedDirs): void {
   mkdirSync(dirs.outboxDir, { recursive: true });
   mkdirSync(dirs.doneDir, { recursive: true });
   mkdirSync(dirs.failedDir, { recursive: true });
   mkdirSync(dirs.processingDir, { recursive: true });
 }
 
-function logResult(
+export function logResult(
   sentLogFile: string,
   entry: OutboxLogEntry,
   result: SentLogResult,
@@ -74,6 +77,20 @@ function logResult(
 ): void {
   appendFileSync(sentLogFile, formatSentLogLine(entry, result, detail));
   log(`Outbox ${fileName}: ${result}${detail ? ` (${detail})` : ''}`);
+}
+
+/**
+ * Startprüfung (#1714): `data/outbox` muss ein echter Ordner sein. Ein Symlink
+ * würde Claudes Briefkasten samt done/failed/.processing wieder in einen fremd
+ * beschreibbaren Ordner legen. Fehlt der Ordner, legt der Watcher ihn an.
+ */
+export function assertOutboxIsRealDir(outboxDir: string = OUTBOX_DIR): void {
+  const stat = lstatSync(outboxDir, { throwIfNoEntry: false });
+  if (!stat || stat.isDirectory()) return;
+  throw new Error(
+    `${outboxDir} ist ${stat.isSymbolicLink() ? 'ein Symlink' : 'kein Ordner'}, erwartet wird ein echter Ordner ` +
+      '(#1714). Eintrag entfernen und den Ordner neu anlegen; App-Aufträge gehören in appInboxDir (config/app-inbox.json).',
+  );
 }
 
 export interface OutboxWatcherHandle {
@@ -92,7 +109,11 @@ export const POLL_INTERVAL_MS = 5_000;
  * da der injizierte sendFn dann eine tote Session nutzen würde).
  */
 export function startOutboxWatcher(
-  opts: OutboxWatcherOptions & { intervalMs?: number },
+  opts: OutboxWatcherOptions & {
+    intervalMs?: number;
+    /** Läuft in jedem Tick NACH dem eigenen Briefkasten (App-Eingang, #1714). */
+    afterOutbox?: () => Promise<void>;
+  },
 ): OutboxWatcherHandle {
   const log = opts.log ?? (() => {});
   recoverOrphans({ ...opts, log });
@@ -102,6 +123,7 @@ export function startOutboxWatcher(
     if (running) return;
     running = true;
     processOutboxOnce(opts)
+      .then(() => opts.afterOutbox?.())
       .catch((err) => log(`Outbox-Watcher-Fehler: ${String(err)}`))
       .finally(() => {
         running = false;
